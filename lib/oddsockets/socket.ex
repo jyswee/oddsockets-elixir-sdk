@@ -53,8 +53,22 @@ defmodule OddSockets.Socket do
 
   @impl true
   def handle_frame({:text, msg}, state) do
+    state = Map.put(state, :last_frame_ms, System.monotonic_time(:millisecond))
+
     cond do
       String.starts_with?(msg, "0") ->
+        # The worker pings within pingInterval + pingTimeout; no frame for that
+        # long means the connection is gone even if no error ever arrives.
+        state =
+          case Jason.decode(strip(msg, 1)) do
+            {:ok, %{"pingInterval" => pi, "pingTimeout" => pt}} when pi > 0 and pt > 0 ->
+              Process.send_after(self(), :watchdog, 1_000)
+              Map.put(state, :read_window_ms, pi + pt)
+
+            _ ->
+              state
+          end
+
         # Engine.IO OPEN -> Socket.IO CONNECT carrying auth credentials. A
         # minted short-lived token (token mode) replaces the static API key.
         credentials =
@@ -81,6 +95,11 @@ defmodule OddSockets.Socket do
       String.starts_with?(msg, "44") ->
         send(state.owner, {:socket_error, strip(msg, 2)})
         {:ok, state}
+
+      String.starts_with?(msg, "41") ->
+        # Socket.IO DISCONNECT from the worker (e.g. it is draining): close, and
+        # the owner reconnects on {:socket_closed, _}.
+        {:close, state}
 
       String.starts_with?(msg, "42") ->
         case Jason.decode(strip(msg, 2)) do
@@ -109,6 +128,19 @@ defmodule OddSockets.Socket do
   end
 
   def handle_cast(_msg, state), do: {:ok, state}
+
+  @impl true
+  def handle_info(:watchdog, %{read_window_ms: window} = state) do
+    if System.monotonic_time(:millisecond) - Map.get(state, :last_frame_ms, 0) > window do
+      Logger.warning("OddSockets: no frame from the worker for #{window} ms, closing")
+      {:close, state}
+    else
+      Process.send_after(self(), :watchdog, 1_000)
+      {:ok, state}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:ok, state}
 
   @impl true
   def handle_disconnect(_reason, state) do

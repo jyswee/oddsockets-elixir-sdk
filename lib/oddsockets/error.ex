@@ -19,3 +19,15 @@ defmodule OddSockets.Error do
     %__MODULE__{message: message}
   end
 end
+
+defmodule OddSockets.TokenRetryAfterError do
+  @moduledoc """
+  Raised by a `token_provider` to tell the client WHEN to retry a failed
+  mint (e.g. from an HTTP 429 Retry-After header), instead of the default
+  30s backoff. (FEAT-2026-1004-0110)
+  """
+
+  defexception [:message, :retry_after_seconds]
+
+  @type t :: %__MODULE__{message: String.t() | nil, retry_after_seconds: number() | nil}
+end

@@ -460,6 +460,12 @@ defmodule OddSockets do
         connect_timer: nil
     }
 
+    # A new connection starts with no subscriptions on the worker: ask every
+    # channel to send its subscription again (none on a first connect). This is
+    # a message, not a call - the channel's request goes back through this
+    # process, which must be free to answer it.
+    Enum.each(state.channels, fn {_name, channel_pid} -> send(channel_pid, :resubscribe) end)
+
     broadcast_event(:connected, new_state)
 
     if state.assignment do
@@ -482,7 +488,7 @@ defmodule OddSockets do
         {:error, reason} ->
           Logger.warning("OddSockets token refresh failed: #{inspect(reason)}")
           broadcast_event(:error, {:token_refresh_failed, reason}, state)
-          {:noreply, %{state | token_refresh_timer: nil}}
+          {:noreply, schedule_token_refresh_retry(%{state | token_refresh_timer: nil}, reason)}
       end
     else
       {:noreply, state}
@@ -497,6 +503,8 @@ defmodule OddSockets do
 
     if state.connect_from, do: GenServer.reply(state.connect_from, {:error, reason})
 
+    # The worker refused the handshake: close that socket rather than leave it open.
+    state = retire_socket(state)
     {:noreply, %{state | connection_state: :disconnected, connect_from: nil, connect_timer: nil}}
   end
 
@@ -507,7 +515,10 @@ defmodule OddSockets do
 
   def handle_info({:socket_closed, socket}, state) do
     if socket == state.socket and not state.intentional_disconnect do
-      new_state = %{state | connection_state: :disconnected, socket: nil}
+      # Drop the monitor too, so the socket process's :DOWN does not schedule
+      # a second reconnect for the same drop.
+      if state.socket_ref, do: Process.demonitor(state.socket_ref, [:flush])
+      new_state = %{state | connection_state: :disconnected, socket: nil, socket_ref: nil}
       broadcast_event(:disconnected, new_state)
       {:noreply, schedule_reconnect(new_state)}
     else
@@ -596,6 +607,8 @@ defmodule OddSockets do
   # timeout. The caller's reply (for an explicit `connect/1`) is deferred until
   # `{:socket_connected, _}` arrives.
   defp start_connection(state) do
+    # Retire any previous socket first so a client never holds two.
+    state = retire_socket(state)
     state = %{state | connection_state: :connecting, intentional_disconnect: false}
     broadcast_event(:connecting, state)
 
@@ -632,6 +645,16 @@ defmodule OddSockets do
         broadcast_event(:error, reason, new_state)
         {:error, reason, new_state}
     end
+  end
+
+  # Closes the current socket (if any) and drops its monitor, so its later
+  # close or :DOWN is not mistaken for a drop of the connection that replaces it.
+  defp retire_socket(%{socket: nil} = state), do: state
+
+  defp retire_socket(state) do
+    if state.socket_ref, do: Process.demonitor(state.socket_ref, [:flush])
+    OddSockets.Socket.close(state.socket)
+    %{state | socket: nil, socket_ref: nil}
   end
 
   # Converts an http(s) worker URL into a Socket.IO WebSocket endpoint.
@@ -692,7 +715,7 @@ defmodule OddSockets do
       ])
     
     headers = [
-      {"User-Agent", "OddSockets-Elixir-SDK/1.0.0"},
+      {"User-Agent", "OddSockets-Elixir-SDK/1.0.1"},
       {"Content-Type", "application/json"}
     ]
     
@@ -740,7 +763,7 @@ defmodule OddSockets do
 
         headers = [
           {"X-API-Key", state.config.api_key},
-          {"User-Agent", "OddSockets-Elixir-SDK/1.0.0"}
+          {"User-Agent", "OddSockets-Elixir-SDK/1.0.1"}
         ]
 
         case HTTPoison.get(url, headers, timeout: 10_000, recv_timeout: 10_000) do
@@ -1011,7 +1034,11 @@ defmodule OddSockets do
       try do
         {:ok, state.config.token_provider.()}
       rescue
-        e -> {:error, {:token_provider_failed, Exception.message(e)}}
+        e in OddSockets.TokenRetryAfterError ->
+          {:error, {:token_provider_failed, Exception.message(e), e.retry_after_seconds}}
+
+        e ->
+          {:error, {:token_provider_failed, Exception.message(e)}}
       end
 
     with {:ok, raw} <- minted,
@@ -1077,6 +1104,32 @@ defmodule OddSockets do
 
       _ ->
         %{state | token_refresh_timer: nil}
+    end
+  end
+
+  # Retries a failed silent refresh honoring the provider's retry-after hint
+  # (`OddSockets.TokenRetryAfterError`, fallback 30s) while still inside the
+  # worker's 90s stale-while-refresh grace window; outside it, gives up until
+  # the next reconnect re-resolves the token. (FEAT-2026-1004-0110)
+  defp schedule_token_refresh_retry(state, reason) do
+    retry_sec =
+      case reason do
+        {:token_provider_failed, _msg, retry_after}
+        when is_number(retry_after) and retry_after > 0 ->
+          retry_after
+
+        _ ->
+          30
+      end
+
+    retry_ms = trunc(retry_sec * 1000)
+    now_ms = System.system_time(:millisecond)
+
+    if is_integer(state.token_expires_at) and
+         now_ms + retry_ms < state.token_expires_at + 90_000 do
+      %{state | token_refresh_timer: Process.send_after(self(), :token_refresh, retry_ms)}
+    else
+      state
     end
   end
 

@@ -332,6 +332,23 @@ defmodule OddSockets.Channel do
     {:noreply, new_state}
   end
 
+  # Sent by the client after a reconnect: the worker forgot this connection's
+  # subscriptions, so send this channel's subscription again with its original
+  # options (callbacks are kept). On failure the channel is marked unsubscribed,
+  # so a later subscribe/3 goes through instead of returning early.
+  def handle_info(:resubscribe, %{subscribed: true} = state) do
+    case send_subscribe_request(state) do
+      :ok ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        Logger.warning("OddSockets re-subscribe failed for #{state.name}: #{inspect(reason)}")
+        {:noreply, %{state | subscribed: false}}
+    end
+  end
+
+  def handle_info(:resubscribe, state), do: {:noreply, state}
+
   ## Private Functions
 
   defp is_client_connected?(client) do
